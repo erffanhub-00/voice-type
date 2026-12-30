@@ -48,13 +48,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build portable executable
+        working-directory: src-tauri
+        run: cargo build --release
+      - name: Self-test (real download + engine load)
+        shell: pwsh
+        run: |
+          $env:VOICETYPE_DATA_DIR = "$env:RUNNER_TEMP\voicetype-data"
+          $p = Start-Process -FilePath "src-tauri\target\release\VoiceType.exe" -ArgumentList "--self-test" -Wait -PassThru
+          Get-Content "$env:VOICETYPE_DATA_DIR\self-test.log"
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force VoiceType | Out-Null
+          Copy-Item src-tauri\target\release\VoiceType.exe VoiceType\
+          Copy-Item README.md VoiceType\README.md
+          Copy-Item README_fa.md VoiceType\README_fa.md
+          Compress-Archive -Path VoiceType -DestinationPath "VoiceType_${{ github.ref_name }}_portable.zip"
+      - name: Upload to release
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: src-tauri
-          tagName: ${{ github.ref_name }}
-          releaseName: "VoiceType ${{ github.ref_name }}"
-          releaseBody: "Tiny offline voice typing for Windows. Download the installer below, open Settings, download your language, and speak."
-          releaseDraft: false
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload ${{ github.ref_name }} "VoiceType_${{ github.ref_name }}_portable.zip" --clobber
