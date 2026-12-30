@@ -25,6 +25,11 @@ fn sources(file: &str) -> Vec<String> {
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_per_read(Some(std::time::Duration::from_secs(30)))
         .user_agent("VoiceType/0.2")
