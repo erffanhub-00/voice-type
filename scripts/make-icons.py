@@ -1,4 +1,6 @@
+import os
 from PIL import Image, ImageDraw
+os.makedirs("src-tauri/icons", exist_ok=True)
 def icon(size, listening=False):
     s=size; img=Image.new("RGBA",(s,s),(0,0,0,0)); d=ImageDraw.Draw(img)
     m=s*0.06; r=s*0.22
