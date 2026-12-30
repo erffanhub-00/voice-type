@@ -42,14 +42,42 @@ mod imp {
         VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
-        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT,
+        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow,
+        PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
+        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SW_HIDE,
+        SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT,
         WM_RBUTTONDOWN, WM_SYSKEYDOWN,
     };
 
     pub fn foreground() -> isize {
         unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    pub fn is_window(hwnd: isize) -> bool {
+        hwnd != 0 && unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
+    }
+
+    /// Show a window without activating it. Tauri's `show()` activates,
+    /// which steals the typing cursor from the user's text field.
+    pub fn show_no_activate(hwnd: isize) {
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide_window(hwnd: isize) {
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+        }
+    }
+
+    /// Give the typing cursor back to the window the user was writing in.
+    pub fn focus_window(hwnd: isize) {
+        if is_window(hwnd) {
+            unsafe {
+                let _ = SetForegroundWindow(HWND(hwnd as *mut _));
+            }
+        }
     }
 
     fn integrity_of_process(pid: u32) -> Option<u32> {
@@ -236,7 +264,10 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{foreground, foreground_is_elevated, set_bar_hwnd, type_text, TakeoverWatch};
+pub use imp::{
+    focus_window, foreground, foreground_is_elevated, hide_window, is_window, set_bar_hwnd,
+    show_no_activate, type_text, TakeoverWatch,
+};
 
 #[cfg(not(windows))]
 mod stub {
@@ -247,6 +278,12 @@ mod stub {
         false
     }
     pub fn set_bar_hwnd(_hwnd: isize) {}
+    pub fn is_window(_hwnd: isize) -> bool {
+        false
+    }
+    pub fn show_no_activate(_hwnd: isize) {}
+    pub fn hide_window(_hwnd: isize) {}
+    pub fn focus_window(_hwnd: isize) {}
     pub fn type_text(_text: &str) -> Result<(), String> {
         Ok(())
     }
@@ -262,4 +299,7 @@ mod stub {
 }
 
 #[cfg(not(windows))]
-pub use stub::{foreground, foreground_is_elevated, set_bar_hwnd, type_text, TakeoverWatch};
+pub use stub::{
+    focus_window, foreground, foreground_is_elevated, hide_window, is_window, set_bar_hwnd,
+    show_no_activate, type_text, TakeoverWatch,
+};

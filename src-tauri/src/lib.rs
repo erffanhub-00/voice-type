@@ -35,6 +35,9 @@ pub struct AppState {
     shortcut_error: Mutex<Option<String>>,
     watch: Mutex<Option<typing::TakeoverWatch>>,
     tray_bar_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    /// Last foreground window that was not ours: where the user was
+    /// writing before they reached for the bar.
+    last_external: Mutex<isize>,
 }
 
 /// The download queue: one active download, the rest waiting in order.
@@ -123,10 +126,23 @@ fn open_settings(app: &AppHandle) {
 /// either way; the tray menu's checkmark always matches the bar.
 fn set_bar_visible(app: &AppHandle, visible: bool) {
     if let Some(win) = app.get_webview_window("bar") {
-        if visible {
-            let _ = win.show();
-        } else {
-            let _ = win.hide();
+        let already = win.is_visible().unwrap_or(false);
+        if visible && !already {
+            // Never win.show(): it activates the bar and steals the
+            // typing cursor from the user's text field.
+            match win.hwnd() {
+                Ok(hwnd) => typing::show_no_activate(hwnd.0 as isize),
+                Err(_) => {
+                    let _ = win.show();
+                }
+            }
+        } else if !visible && already {
+            match win.hwnd() {
+                Ok(hwnd) => typing::hide_window(hwnd.0 as isize),
+                Err(_) => {
+                    let _ = win.hide();
+                }
+            }
         }
     }
     let item = app
@@ -160,7 +176,7 @@ fn toggle_dictation(app: &AppHandle) {
         notice(app, "This language is still downloading");
         return;
     }
-    let fg = typing::foreground();
+    let mut fg = typing::foreground();
     let own_window = ["bar", "settings"].iter().any(|label| {
         app.get_webview_window(label)
             .and_then(|w| w.hwnd().ok())
@@ -168,8 +184,15 @@ fn toggle_dictation(app: &AppHandle) {
             == Some(fg)
     });
     if own_window {
-        notice(app, "Click where you want to write first");
-        return;
+        // Clicking the bar can still pull focus to it on some systems.
+        // The user was writing somewhere a moment ago; go back there
+        // instead of scolding them.
+        fg = *state.last_external.lock().unwrap();
+        if !typing::is_window(fg) {
+            notice(app, "Click where you want to write first");
+            return;
+        }
+        typing::focus_window(fg);
     }
     set_bar_visible(app, true);
     *state.target.lock().unwrap() = fg;
@@ -276,6 +299,12 @@ fn spawn_engine_pump(app: AppHandle) {
                         notice(&app, "Text held here — this app cannot receive typing");
                         emit_state(&app);
                     } else {
+                        if fg == bar && typing::is_window(target) {
+                            // Focus slipped to the bar; put the cursor
+                            // back before typing, never type into the bar.
+                            typing::focus_window(target);
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                        }
                         let needs_space = matches!(last_char, Some(c) if !c.is_whitespace())
                             && !text.starts_with(|c: char| ".,!?;:%)]}".contains(c));
                         let to_type = if needs_space {
@@ -484,6 +513,11 @@ fn switch_language(app: AppHandle, state: State<AppState>) {
     };
     let _ = state.engine.commands.send(Command::Preload { code: next });
     emit_state(&app);
+    // Hand the typing cursor back to where the user was writing.
+    let last = *state.last_external.lock().unwrap();
+    if typing::is_window(last) && typing::foreground() != last {
+        typing::focus_window(last);
+    }
 }
 
 #[tauri::command]
@@ -841,6 +875,7 @@ pub fn run() {
             shortcut_error: Mutex::new(None),
             watch: Mutex::new(None),
             tray_bar_toggle: Mutex::new(None),
+            last_external: Mutex::new(0),
         })
         .manage(DownloadTx(queue_tx))
         .invoke_handler(tauri::generate_handler![
@@ -963,6 +998,26 @@ pub fn run() {
                     }
                 }
             }
+            // Remember where the user is writing, so reaching for the
+            // bar never loses their place.
+            let poll_app = handle.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let fg = typing::foreground();
+                if fg == 0 {
+                    continue;
+                }
+                let own = ["bar", "settings"].iter().any(|label| {
+                    poll_app
+                        .get_webview_window(label)
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        == Some(fg)
+                });
+                if !own {
+                    *poll_app.state::<AppState>().last_external.lock().unwrap() = fg;
+                }
+            });
             emit_state(&handle);
             Ok(())
         })

@@ -1,6 +1,6 @@
 [package]
 name = "voice-type"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "MIT"
 description = "Tiny offline voice typing for Windows. Press the shortcut, speak, text appears at your cursor."
