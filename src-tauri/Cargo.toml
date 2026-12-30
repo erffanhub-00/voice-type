@@ -6,6 +6,10 @@ license = "MIT"
 description = "Tiny offline voice typing for Windows. Press the shortcut, speak, text appears at your cursor."
 repository = "https://github.com/erffanhub-00/voice-type"
 
+[[bin]]
+name = "VoiceType"
+path = "src/main.rs"
+
 [lib]
 name = "voice_type_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
