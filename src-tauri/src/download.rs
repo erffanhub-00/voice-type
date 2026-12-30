@@ -8,7 +8,29 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-const BASE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models";
+const COMMIT: &str = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84";
+
+/// The same pinned file from three independent hosts. Some networks
+/// cannot reach raw.githubusercontent.com, so each source is tried in
+/// turn and the first that delivers the verified bytes wins.
+fn sources(file: &str) -> Vec<String> {
+    vec![
+        format!(
+            "https://api.github.com/repos/dkaraush/tinyasr/contents/models/{file}?ref={COMMIT}"
+        ),
+        format!("https://raw.githubusercontent.com/dkaraush/tinyasr/{COMMIT}/models/{file}"),
+        format!("https://cdn.statically.io/gh/dkaraush/tinyasr/{COMMIT}/models/{file}"),
+    ]
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(30)))
+        .user_agent("VoiceType/0.2")
+        .build()
+        .into()
+}
 
 #[derive(Clone)]
 pub enum DownloadEvent {
@@ -70,6 +92,69 @@ pub fn download_language(code: String, tx: Sender<DownloadEvent>) {
     });
 }
 
+/// Stream one source into the `.part` file, resuming what is already
+/// there. Fails fast on a dead host so the next source gets its turn.
+fn download_from(
+    url: &str,
+    part: &Path,
+    size: u64,
+    code: &str,
+    tx: &Sender<DownloadEvent>,
+) -> Result<(), String> {
+    let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if have > size {
+        let _ = std::fs::remove_file(part);
+        have = 0;
+    }
+    if have == size {
+        return Ok(());
+    }
+    let mut req = agent().get(url);
+    if url.contains("api.github.com") {
+        req = req.header("Accept", "application/vnd.github.raw+json");
+    }
+    if have > 0 {
+        req = req.header("Range", &format!("bytes={have}-"));
+    }
+    let mut resp = req.call().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        return Err(format!("HTTP {status}"));
+    }
+    // Server ignored the range: start over.
+    let append = have > 0 && status == 206;
+    if !append {
+        have = 0;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(part)
+        .map_err(|e| e.to_string())?;
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        have += n as u64;
+        let _ = tx.send(DownloadEvent::Progress {
+            code: code.to_string(),
+            done: have.min(size),
+            total: size,
+        });
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    if have < size {
+        return Err("connection closed early".into());
+    }
+    Ok(())
+}
+
 /// Download one gzipped file with resume, verify it, decompress atomically.
 fn fetch(
     file: &str,
@@ -89,40 +174,22 @@ fn fetch(
         have = 0;
     }
     if have < size {
-        let url = format!("{BASE}/{file}");
-        let mut req = ureq::get(&url);
-        if have > 0 {
-            req = req.header("Range", &format!("bytes={have}-"));
-        }
-        let mut resp = req.call().map_err(|e| format!("download failed: {e}"))?;
-        // Server ignored the range: start over.
-        let append = have > 0 && resp.status().as_u16() == 206;
-        if !append {
-            have = 0;
-        }
-        let mut out = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append)
-            .truncate(!append)
-            .open(&part)
-            .map_err(|e| e.to_string())?;
-        let mut reader = resp.body_mut().as_reader();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
+        let mut last_err = String::new();
+        let mut complete = false;
+        for url in sources(file) {
+            match download_from(&url, &part, size, code, tx) {
+                Ok(()) => {
+                    complete = true;
+                    break;
+                }
+                Err(e) => last_err = e,
             }
-            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            have += n as u64;
-            let _ = tx.send(DownloadEvent::Progress {
-                code: code.to_string(),
-                done: have.min(size),
-                total: size,
-            });
         }
-        out.flush().map_err(|e| e.to_string())?;
+        if !complete {
+            return Err(format!(
+                "Could not download. Check your internet connection and try again. ({last_err})"
+            ));
+        }
     }
     // Verify: git blob sha1 of the gzipped file.
     let gz = std::fs::read(&part).map_err(|e| e.to_string())?;

@@ -81,6 +81,19 @@ fn load(code: &str, loaded: &mut Option<Loaded>) -> Result<(), String> {
     Ok(())
 }
 
+/// Load a language and run one silent second through a session.
+/// Used by `--self-test` so CI exercises the real engine end to end.
+pub fn load_check(code: &str) -> Result<(), String> {
+    let mut loaded = None;
+    load(code, &mut loaded)?;
+    let models = &loaded.as_ref().unwrap().models;
+    let mut session = tinyasr::Session::new(models, code, tinyasr::Options::default())
+        .map_err(|e| format!("session: {e}"))?;
+    let _ = session.push(&vec![0.0f32; 16_000]);
+    let _ = session.finish();
+    Ok(())
+}
+
 fn run(cmd_rx: Receiver<Command>, evt: Sender<EngineEvent>) {
     let mut loaded: Option<Loaded> = None;
     while let Ok(cmd) = cmd_rx.recv() {

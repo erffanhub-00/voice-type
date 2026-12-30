@@ -43,7 +43,10 @@
 
 ## دانلود
 
-نصب‌کننده رو از [Releases](https://github.com/erffanhub-00/voice-type/releases) بگیر.
+زیپ پورتابل رو از [Releases](https://github.com/erffanhub-00/voice-type/releases) بگیر،
+هرجا خواستی از حالت فشرده درش بیار و `VoiceType.exe` رو اجرا کن. هیچ‌چیزی نصب
+نمی‌شه: تنظیمات و زبان‌های دانلودشده توی پوشه `data` کنار خود فایل اجرایی‌ان،
+پس کل پوشه رو می‌تونی با هم جابه‌جا یا پاک کنی.
 
 ویندوز ممکنه بار اول برای برنامه بدون امضا هشدار بده: **More info → Run anyway**
 رو بزن.
@@ -53,7 +56,7 @@
 ```powershell
 python scripts/make-icons.py
 cd src-tauri
-cargo tauri build
+cargo build --release
 ```
 
 به Rust و پیش‌نیازهای Tauri برای ویندوز نیاز داره.

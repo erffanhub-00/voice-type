@@ -1,1 +1,55 @@
-{"$schema":"https://schema.tauri.app/config/2","app":{"security":{"csp":null},"windows":[{"alwaysOnTop":true,"decorations":false,"focus":false,"height":64,"label":"bar","resizable":false,"shadow":false,"skipTaskbar":true,"title":"VoiceType","transparent":true,"url":"bar.html","width":248},{"center":true,"decorations":false,"height":640,"label":"settings","minHeight":420,"minWidth":380,"resizable":true,"title":"VoiceType Settings","transparent":false,"url":"settings.html","visible":false,"width":560}],"withGlobalTauri":true},"build":{"frontendDist":"../ui"},"bundle":{"active":true,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.ico"],"targets":["nsis"],"windows":{"nsis":{"installMode":"currentUser"}}},"identifier":"hub.erffan.voicetype","productName":"VoiceType","version":"0.1.0"}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": null
+    },
+    "windows": [
+      {
+        "alwaysOnTop": true,
+        "decorations": false,
+        "focus": false,
+        "height": 64,
+        "label": "bar",
+        "resizable": false,
+        "shadow": false,
+        "skipTaskbar": true,
+        "title": "VoiceType",
+        "transparent": true,
+        "url": "bar.html",
+        "width": 248
+      },
+      {
+        "center": true,
+        "decorations": true,
+        "height": 640,
+        "label": "settings",
+        "minHeight": 420,
+        "minWidth": 380,
+        "resizable": true,
+        "title": "VoiceType Settings",
+        "transparent": false,
+        "url": "settings.html",
+        "visible": false,
+        "width": 560,
+        "shadow": true
+      }
+    ],
+    "withGlobalTauri": true
+  },
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  },
+  "identifier": "hub.erffan.voicetype",
+  "productName": "VoiceType",
+  "version": "0.2.0"
+}

@@ -524,6 +524,81 @@ fn save_bar_pos(state: State<AppState>, x: f32, y: f32) {
     cfg.save();
 }
 
+/// `VoiceType.exe --self-test`: download Persian+English into the
+/// portable data folder, load the engine, and report. CI runs this on
+/// Windows so every section except mic/typing is exercised for real.
+pub fn self_test() -> i32 {
+    let log_path = crate::config::data_dir().join("self-test.log");
+    let mut lines: Vec<String> = Vec::new();
+    let mut ok = true;
+    let mut step = |name: &str, result: Result<(), String>, lines: &mut Vec<String>| {
+        match result {
+            Ok(()) => lines.push(format!("OK   {name}")),
+            Err(e) => {
+                ok = false;
+                lines.push(format!("FAIL {name}: {e}"));
+            }
+        }
+    };
+    let _ = std::fs::create_dir_all(crate::config::data_dir());
+    step(
+        "portable data folder writable",
+        std::fs::write(crate::config::data_dir().join(".probe"), b"ok")
+            .map_err(|e| e.to_string()),
+        &mut lines,
+    );
+    step(
+        "catalog has fa+en sharing one pack",
+        if crate::catalog::language("fa").map(|l| l.pack)
+            == crate::catalog::language("en").map(|l| l.pack)
+        {
+            Ok(())
+        } else {
+            Err("pack mismatch".into())
+        },
+        &mut lines,
+    );
+    // Real download through the same code path the settings button uses.
+    let (tx, rx) = std::sync::mpsc::channel::<DownloadEvent>();
+    download::download_language("fa".to_string(), tx);
+    let mut download_result = Err("timed out".to_string());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(DownloadEvent::Done { .. }) => {
+                download_result = Ok(());
+                break;
+            }
+            Ok(DownloadEvent::Failed { message, .. }) => {
+                download_result = Err(message);
+                break;
+            }
+            Ok(DownloadEvent::Progress { .. }) => {}
+            Err(_) => break,
+        }
+    }
+    step("download Persian language", download_result, &mut lines);
+    step(
+        "language ready on disk",
+        if download::language_ready("fa") && download::language_ready("en") {
+            Ok(())
+        } else {
+            Err("files missing".into())
+        },
+        &mut lines,
+    );
+    step("engine loads fa", engine::load_check("fa"), &mut lines);
+    step("engine loads en", engine::load_check("en"), &mut lines);
+    let report = lines.join("\n");
+    let _ = std::fs::write(&log_path, &report);
+    println!("{report}");
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
 pub fn run() {
     let config = Config::load();
     let engine = engine::spawn();

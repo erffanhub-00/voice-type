@@ -1,6 +1,5 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const win = window.__TAURI__.window.getCurrentWindow();
 
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -96,10 +95,16 @@ $("shortcut").addEventListener("change", (e) =>
   invoke("set_shortcut", { index: Number(e.target.value) }));
 $("startToggle").addEventListener("click", () =>
   invoke("set_start_with_windows", { enabled: !(state && state.startWithWindows) }));
-$("closeBtn").addEventListener("click", () => win.hide());
 
 listen("state", () => refresh());
-listen("download", () => refresh());
+listen("download", (e) => {
+  if (e.payload && e.payload.error) {
+    const error = $("error");
+    error.textContent = e.payload.error;
+    error.classList.add("show");
+  }
+  refresh();
+});
 listen("notice", (e) => {
   const error = $("error");
   error.textContent = e.payload;

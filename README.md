@@ -45,7 +45,11 @@ cursor with punctuation.
 
 ## Download
 
-Get the installer from [Releases](https://github.com/erffanhub-00/voice-type/releases).
+Get the portable zip from
+[Releases](https://github.com/erffanhub-00/voice-type/releases), unzip it
+anywhere, and run `VoiceType.exe`. Nothing is installed: settings and
+downloaded languages live in the `data` folder beside the executable, so
+the whole folder can move or be deleted as one.
 
 Windows may warn about an unsigned app on first run: choose
 **More info → Run anyway**.
@@ -55,7 +59,7 @@ Windows may warn about an unsigned app on first run: choose
 ```powershell
 python scripts/make-icons.py
 cd src-tauri
-cargo tauri build
+cargo build --release
 ```
 
 Requires Rust and the Tauri prerequisites for Windows.
