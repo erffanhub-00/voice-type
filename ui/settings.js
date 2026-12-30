@@ -172,7 +172,8 @@ listen("update", (e) => {
     updateUrl = p.downloadUrl;
     btn.disabled = false;
     btn.textContent = `Update to ${p.latest}`;
-    status.textContent = `Version ${p.latest} is available · ${Math.round(p.sizeMb)} MB. Your settings and languages stay.`;
+    const size = p.sizeMb > 0 ? ` · ${Math.round(p.sizeMb)} MB` : "";
+    status.textContent = `Version ${p.latest} is available${size}. Your settings and languages stay.`;
   } else if (p.state === "downloading") {
     btn.textContent = `Downloading… ${Math.round((p.progress || 0) * 100)}%`;
   } else if (p.state === "restarting") {

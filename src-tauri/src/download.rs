@@ -25,7 +25,18 @@ fn sources(file: &str) -> Vec<String> {
 }
 
 pub(crate) fn agent() -> ureq::Agent {
+    agent_inner(true)
+}
+
+/// Same agent without following redirects, so the update check can
+/// read the latest-release redirect target itself.
+pub(crate) fn agent_no_redirect() -> ureq::Agent {
+    agent_inner(false)
+}
+
+fn agent_inner(follow_redirects: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .max_redirects(if follow_redirects { 10 } else { 0 })
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)

@@ -31,7 +31,9 @@ languages, fully offline after a one-time language download.
 ## Languages
 
 Open Settings and download only the languages you need, about 30 MB each.
-Disable a language any time and re-enable it whenever you want. Live text
+Pick several at once: they queue up and install one after another, so you
+can walk away. Disable a language any time and re-enable it whenever you
+want. Live text
 shows in the bar while you speak; finished sentences are typed at your
 cursor with punctuation.
 
@@ -41,7 +43,7 @@ cursor with punctuation.
 - No account, no history, no tracking
 - The microphone is open only while you dictate, and the bar and tray icon
   show it clearly
-- The only network use is downloading a language you asked for
+- The only network use is a language download or an update check you asked for
 
 ## Download
 
@@ -53,6 +55,11 @@ the whole folder can move or be deleted as one.
 
 Windows may warn about an unsigned app on first run: choose
 **More info → Run anyway**.
+
+Updates are one click: **Settings → General → Check for updates**. The app
+downloads the new version, restarts itself, and your settings and languages
+stay exactly as they were. Right-click the tray icon to hide or show the
+floating bar without quitting.
 
 ## Build from source
 

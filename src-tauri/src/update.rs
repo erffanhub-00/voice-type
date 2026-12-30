@@ -34,6 +34,43 @@ fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 pub fn check() -> Result<UpdateInfo, String> {
+    // The API gives the exact asset and size, but api.github.com is
+    // unreachable on some networks; fall back to the plain
+    // releases/latest redirect on github.com, which needs no API.
+    check_via_api().or_else(|_| check_via_redirect())
+}
+
+fn check_via_redirect() -> Result<UpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let resp = crate::download::agent_no_redirect()
+        .get("https://github.com/erffanhub-00/voice-type/releases/latest")
+        .call()
+        .map_err(|_| "Could not check for updates. Check your internet connection.".to_string())?;
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let latest = location
+        .rsplit("/tag/v")
+        .next()
+        .filter(|v| !v.is_empty() && *v != location)
+        .ok_or("Could not check for updates. Try again later.")?
+        .trim()
+        .to_string();
+    Ok(UpdateInfo {
+        available: is_newer(&latest, &current),
+        download_url: format!(
+            "https://github.com/erffanhub-00/voice-type/releases/download/v{latest}/VoiceType_v{latest}_portable.zip"
+        ),
+        size_mb: 0.0,
+        current,
+        latest,
+    })
+}
+
+fn check_via_api() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let mut resp = crate::download::agent()
         .get(LATEST_RELEASE)
