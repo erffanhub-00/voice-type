@@ -2,7 +2,7 @@
 
 # voice-type
 
-**فارسی: [README_fa.md](README_fa.md)**
+> [فارسی](README_fa.md)
 
 Tiny offline voice typing for Windows. Press the shortcut or the microphone
 button, speak, and your words appear where your cursor is — in Telegram, your
