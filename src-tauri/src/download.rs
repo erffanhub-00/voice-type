@@ -7,6 +7,7 @@ use sha1::{Digest, Sha1};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 const COMMIT: &str = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84";
 
@@ -32,7 +33,7 @@ fn agent() -> ureq::Agent {
         )
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_per_read(Some(std::time::Duration::from_secs(30)))
-        .user_agent("VoiceType/0.2")
+        .user_agent("VoiceType/0.3")
         .build()
         .into()
 }
@@ -61,8 +62,13 @@ pub fn language_ready(code: &str) -> bool {
 }
 
 /// Download whatever `code` needs, in a background thread.
+/// One download at a time: parallel pack downloads only fight over
+/// bandwidth and the shared VAD file.
+static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn download_language(code: String, tx: Sender<DownloadEvent>) {
     std::thread::spawn(move || {
+        let _guard = DOWNLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let result = (|| -> Result<(), String> {
             let lang = catalog::language(&code).ok_or("unknown language")?;
             let pack = catalog::pack(lang.pack).ok_or("unknown pack")?;

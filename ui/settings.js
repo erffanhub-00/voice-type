@@ -37,13 +37,13 @@ function renderLanguages() {
       bar.className = "progress";
       bar.innerHTML = `<i style="width:${Math.round(lang.progress * 100)}%"></i>`;
       const pill = document.createElement("button");
-      pill.className = "pill downloading";
+      pill.className = "pill-btn downloading";
       pill.disabled = true;
       pill.textContent = `${Math.round(lang.progress * 100)}%`;
       row.append(bar, pill);
     } else if (lang.enabled) {
       const pill = document.createElement("button");
-      pill.className = "pill off";
+      pill.className = "pill-btn off";
       pill.textContent = "Disable";
       pill.title = "Turn this language off. You can turn it back on any time.";
       pill.addEventListener("click", () =>
@@ -51,7 +51,7 @@ function renderLanguages() {
       row.append(pill);
     } else {
       const pill = document.createElement("button");
-      pill.className = "pill";
+      pill.className = "pill-btn";
       pill.textContent = lang.ready ? "Enable" : `Download · ${Math.round(lang.sizeMb)} MB`;
       pill.addEventListener("click", () =>
         invoke("set_language_enabled", { code: lang.code, enabled: true }));
@@ -112,3 +112,6 @@ listen("notice", (e) => {
 });
 
 refresh();
+
+document.querySelectorAll("[data-link]").forEach((b) =>
+  b.addEventListener("click", () => invoke("open_link", { name: b.dataset.link })));

@@ -510,6 +510,37 @@ fn clear_held(app: AppHandle, state: State<AppState>) {
     emit_state(&app);
 }
 
+
+/// Open one of the About links in the default browser. Fixed list only —
+/// the UI can never ask for an arbitrary URL.
+#[tauri::command]
+fn open_link(name: String) {
+    let url = match name.as_str() {
+        "github" => "https://github.com/erffanhub-00/voice-type",
+        "telegram" => "https://t.me/erffan_hub",
+        "tinyasr" => "https://github.com/dkaraush/tinyasr",
+        _ => return,
+    };
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = url;
+}
+
 #[tauri::command]
 fn hide_bar(app: AppHandle) {
     if let Some(win) = app.get_webview_window("bar") {
@@ -648,7 +679,8 @@ pub fn run() {
             copy_held,
             clear_held,
             hide_bar,
-            save_bar_pos
+            save_bar_pos,
+            open_link
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -708,14 +740,28 @@ pub fn run() {
             if let Some(bar) = app.get_webview_window("bar") {
                 let state = handle.state::<AppState>();
                 let pos = state.config.lock().unwrap().bar_pos;
-                if let Some((x, y)) = pos {
+                // Restore only if the spot is still on a connected
+                // monitor; otherwise fall back to bottom center.
+                let on_screen = pos.is_some_and(|(x, y)| {
+                    bar.available_monitors().is_ok_and(|monitors| {
+                        monitors.iter().any(|m| {
+                            let p = m.position();
+                            let s = m.size();
+                            x >= p.x as f32
+                                && y >= p.y as f32
+                                && x < (p.x + s.width as i32) as f32
+                                && y < (p.y + s.height as i32) as f32
+                        })
+                    })
+                });
+                if let (Some((x, y)), true) = (pos, on_screen) {
                     let _ = bar.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
                 } else if let Ok(Some(monitor)) = bar.primary_monitor() {
                     // First run: bottom center, above the taskbar.
                     let size = monitor.size();
                     let scale = monitor.scale_factor();
-                    let x = (size.width as f64 / scale - 248.0) / 2.0;
-                    let y = size.height as f64 / scale - 150.0;
+                    let x = (size.width as f64 / scale - 224.0) / 2.0;
+                    let y = size.height as f64 / scale - 140.0;
                     let _ = bar.set_position(tauri::LogicalPosition::new(x, y));
                 }
                 if let Ok(hwnd) = bar.hwnd() {

@@ -1,49 +1,57 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const win = window.__TAURI__.window.getCurrentWindow();
-const LogicalSize = window.__TAURI__.window.LogicalSize;
+const { LogicalSize, LogicalPosition } = window.__TAURI__.window;
 
 const $ = (id) => document.getElementById(id);
+const BAR_WIDTH = 224;
 let state = null;
 let phase = "idle";
 let noticeTimer = null;
+let lastHeight = 0;
+let lastLanguage = null;
 
-function shortCode(code) {
-  if (!code) return "—";
-  return code.split(/[-_]/)[0].toUpperCase();
-}
-
+// Grow upward: the pill stays where the user put it, cards open above it.
 async function fitHeight() {
-  const wrap = document.querySelector(".bar-wrap");
-  const h = Math.ceil(wrap.getBoundingClientRect().height) + 2;
-  try { await win.setSize(new LogicalSize(248, h)); } catch (e) {}
+  const h = Math.ceil($("wrap").getBoundingClientRect().height);
+  if (!h || h === lastHeight) return;
+  const delta = lastHeight ? h - lastHeight : 0;
+  lastHeight = h;
+  try {
+    if (delta) {
+      const pos = await win.outerPosition();
+      const scale = await win.scaleFactor();
+      await win.setPosition(
+        new LogicalPosition(pos.x / scale, pos.y / scale - delta)
+      );
+    }
+    await win.setSize(new LogicalSize(BAR_WIDTH, h));
+  } catch (e) {}
 }
 
 function render() {
   if (!state) return;
-  $("langCode").textContent = shortCode(state.current);
-  $("langBtn").title = state.currentName
-    ? `Language: ${state.currentName} — click to switch`
-    : "No language yet — open Settings";
   const listening = state.listening;
   $("settingsBtn").disabled = listening;
   $("langBtn").disabled = listening || state.enabled.length < 2;
+  $("langBtn").title = state.currentName
+    ? `${state.currentName} — click to switch language`
+    : "No language yet — open Settings";
   const mic = $("micBtn");
   mic.classList.toggle("listening", listening && phase === "listening");
   mic.classList.toggle("loading", listening && phase === "loading");
-  $("micLabel").textContent = !listening
-    ? "Speak"
-    : phase === "loading"
-      ? "Loading…"
-      : "Stop";
   mic.title = listening ? "Stop dictation" : "Start dictation";
+  mic.setAttribute("aria-label", mic.title);
   $("level").classList.toggle("show", listening && phase === "listening");
   const partial = $("partial");
   partial.classList.toggle("show", listening);
   if (!listening) partial.innerHTML = '<span class="placeholder">Listening…</span>';
-  const held = $("held");
-  held.classList.toggle("show", !!state.heldText);
+  $("held").classList.toggle("show", !!state.heldText);
   $("heldText").textContent = state.heldText || "";
+  if (lastLanguage && state.current !== lastLanguage && state.currentName) {
+    showNotice(state.currentName);
+  }
+  lastLanguage = state.current;
   fitHeight();
 }
 
@@ -56,7 +64,7 @@ function showNotice(message) {
   noticeTimer = setTimeout(() => {
     el.classList.remove("show");
     fitHeight();
-  }, 4200);
+  }, 2600);
 }
 
 $("micBtn").addEventListener("click", () => invoke("toggle"));
@@ -67,6 +75,13 @@ $("copyHeld").addEventListener("click", async () => {
   showNotice("Copied");
 });
 $("clearHeld").addEventListener("click", () => invoke("clear_held"));
+
+// Drag from the grip or any empty part of the pill — never from a button.
+$("pill").addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.target.closest("button")) return;
+  e.preventDefault();
+  win.startDragging().catch(() => {});
+});
 
 listen("state", (e) => { state = e.payload; render(); });
 listen("phase", (e) => { phase = e.payload; render(); });
@@ -82,10 +97,10 @@ listen("partial", (e) => {
 });
 listen("level", (e) => {
   const bars = $("level").children;
-  const level = Math.min(1, e.payload * 2.2);
+  const level = Math.min(1, e.payload * 2.4);
   for (let i = 0; i < bars.length; i++) {
-    const threshold = (i + 1) / bars.length;
-    bars[i].style.height = `${4 + Math.max(0, Math.min(1, level / threshold)) * 11}px`;
+    const t = Math.max(0, Math.min(1, level * bars.length - i));
+    bars[i].style.height = `${4 + t * 12}px`;
   }
 });
 listen("notice", (e) => showNotice(e.payload));
