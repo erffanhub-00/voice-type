@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -34,6 +34,7 @@ pub struct AppState {
     downloads: Mutex<Downloads>,
     shortcut_error: Mutex<Option<String>>,
     watch: Mutex<Option<typing::TakeoverWatch>>,
+    tray_bar_toggle: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
 /// The download queue: one active download, the rest waiting in order.
@@ -118,6 +119,27 @@ fn open_settings(app: &AppHandle) {
     }
 }
 
+/// Show or hide the floating bar. The app keeps running in the tray
+/// either way; the tray menu's checkmark always matches the bar.
+fn set_bar_visible(app: &AppHandle, visible: bool) {
+    if let Some(win) = app.get_webview_window("bar") {
+        if visible {
+            let _ = win.show();
+        } else {
+            let _ = win.hide();
+        }
+    }
+    let item = app
+        .state::<AppState>()
+        .tray_bar_toggle
+        .lock()
+        .unwrap()
+        .clone();
+    if let Some(item) = item {
+        let _ = item.set_checked(visible);
+    }
+}
+
 fn toggle_dictation(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.listening.load(Ordering::SeqCst) {
@@ -149,6 +171,7 @@ fn toggle_dictation(app: &AppHandle) {
         notice(app, "Click where you want to write first");
         return;
     }
+    set_bar_visible(app, true);
     *state.target.lock().unwrap() = fg;
     state.held_text.lock().unwrap().clear();
     state.listening.store(true, Ordering::SeqCst);
@@ -695,9 +718,7 @@ fn open_link(name: String) {
 
 #[tauri::command]
 fn hide_bar(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("bar") {
-        let _ = win.hide();
-    }
+    set_bar_visible(&app, false);
 }
 
 #[tauri::command]
@@ -799,9 +820,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("bar") {
-                let _ = win.show();
-            }
+            set_bar_visible(app, true);
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -821,6 +840,7 @@ pub fn run() {
             downloads: Mutex::new(Downloads::default()),
             shortcut_error: Mutex::new(None),
             watch: Mutex::new(None),
+            tray_bar_toggle: Mutex::new(None),
         })
         .manage(DownloadTx(queue_tx))
         .invoke_handler(tauri::generate_handler![
@@ -857,10 +877,12 @@ pub fn run() {
             }
 
             // Tray
-            let show = MenuItem::with_id(app, "show", "Show bar", true, None::<&str>)?;
+            let bar_toggle =
+                CheckMenuItem::with_id(app, "bar", "Floating bar", true, true, None::<&str>)?;
+            *handle.state::<AppState>().tray_bar_toggle.lock().unwrap() = Some(bar_toggle.clone());
             let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &settings, &quit])?;
+            let menu = Menu::with_items(app, &[&bar_toggle, &settings, &quit])?;
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
             TrayIconBuilder::with_id("main")
                 .icon(icon)
@@ -868,10 +890,12 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("bar") {
-                            let _ = win.show();
-                        }
+                    "bar" => {
+                        let visible = app
+                            .get_webview_window("bar")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        set_bar_visible(app, !visible);
                     }
                     "settings" => open_settings(app),
                     "quit" => app.exit(0),
@@ -885,13 +909,11 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("bar") {
-                            if win.is_visible().unwrap_or(false) {
-                                let _ = win.hide();
-                            } else {
-                                let _ = win.show();
-                            }
-                        }
+                        let visible = app
+                            .get_webview_window("bar")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        set_bar_visible(app, !visible);
                     }
                 })
                 .build(app)?;
