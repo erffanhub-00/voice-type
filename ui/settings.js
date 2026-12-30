@@ -16,10 +16,12 @@ function renderLanguages() {
   const rows = languages.filter(
     (l) => !query || l.name.toLowerCase().includes(query) || l.code.toLowerCase().includes(query)
   );
-  // Enabled and downloading first, then alphabetical.
+  // Active download, then the queue in order, then enabled, then A–Z.
+  const rank = (l) =>
+    l.status === "downloading" ? 0 : l.status === "queued" ? 1 : l.enabled ? 2 : 3;
   rows.sort((a, b) =>
-    (b.enabled - a.enabled) ||
-    ((b.progress != null) - (a.progress != null)) ||
+    rank(a) - rank(b) ||
+    (a.queuePosition || 0) - (b.queuePosition || 0) ||
     a.name.localeCompare(b.name)
   );
   for (const lang of rows) {
@@ -32,15 +34,30 @@ function renderLanguages() {
       <span class="code"></span>`;
     row.querySelector(".name").textContent = lang.name;
     row.querySelector(".code").textContent = lang.code;
-    if (lang.progress != null && !lang.enabled) {
+    if (lang.status === "downloading") {
+      const pct = Math.round((lang.progress || 0) * 100);
       const bar = document.createElement("div");
       bar.className = "progress";
-      bar.innerHTML = `<i style="width:${Math.round(lang.progress * 100)}%"></i>`;
-      const pill = document.createElement("button");
-      pill.className = "pill-btn downloading";
-      pill.disabled = true;
-      pill.textContent = `${Math.round(lang.progress * 100)}%`;
-      row.append(bar, pill);
+      bar.innerHTML = `<i style="width:${pct}%"></i>`;
+      const label = document.createElement("span");
+      label.className = "code";
+      label.textContent = `${pct}%`;
+      const cancel = document.createElement("button");
+      cancel.className = "pill-btn off";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", () =>
+        invoke("cancel_download", { code: lang.code }));
+      row.append(bar, label, cancel);
+    } else if (lang.status === "queued") {
+      const label = document.createElement("span");
+      label.className = "code";
+      label.textContent = `Queued · ${lang.queuePosition}`;
+      const cancel = document.createElement("button");
+      cancel.className = "pill-btn off";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", () =>
+        invoke("cancel_download", { code: lang.code }));
+      row.append(label, cancel);
     } else if (lang.enabled) {
       const pill = document.createElement("button");
       pill.className = "pill-btn off";
@@ -98,12 +115,23 @@ $("startToggle").addEventListener("click", () =>
 
 listen("state", () => refresh());
 listen("download", (e) => {
-  if (e.payload && e.payload.error) {
+  const p = e.payload || {};
+  if (p.error) {
     const error = $("error");
-    error.textContent = e.payload.error;
+    error.textContent = p.error;
     error.classList.add("show");
+    refresh();
+  } else if (p.done || p.cancelled) {
+    refresh();
+  } else if (p.progress != null) {
+    // Smooth progress without re-fetching everything.
+    const lang = languages.find((l) => l.code === p.code);
+    if (lang) {
+      lang.progress = p.progress;
+      lang.status = "downloading";
+      renderLanguages();
+    }
   }
-  refresh();
 });
 listen("notice", (e) => {
   const error = $("error");
@@ -115,3 +143,45 @@ refresh();
 
 document.querySelectorAll("[data-link]").forEach((b) =>
   b.addEventListener("click", () => invoke("open_link", { name: b.dataset.link })));
+
+// One-button update: check → update → the app restarts itself.
+let updateUrl = null;
+$("updateBtn").addEventListener("click", () => {
+  const btn = $("updateBtn");
+  if (updateUrl) {
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+    invoke("install_update", { downloadUrl: updateUrl });
+  } else {
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+    $("updateStatus").textContent = "";
+    invoke("check_update");
+  }
+});
+listen("update", (e) => {
+  const p = e.payload || {};
+  const btn = $("updateBtn");
+  const status = $("updateStatus");
+  if (p.state === "uptodate") {
+    updateUrl = null;
+    btn.disabled = false;
+    btn.textContent = "Check for updates";
+    status.textContent = `You're on the latest version (${p.current}).`;
+  } else if (p.state === "available") {
+    updateUrl = p.downloadUrl;
+    btn.disabled = false;
+    btn.textContent = `Update to ${p.latest}`;
+    status.textContent = `Version ${p.latest} is available · ${Math.round(p.sizeMb)} MB. Your settings and languages stay.`;
+  } else if (p.state === "downloading") {
+    btn.textContent = `Downloading… ${Math.round((p.progress || 0) * 100)}%`;
+  } else if (p.state === "restarting") {
+    btn.textContent = "Restarting…";
+    status.textContent = "Update installed. VoiceType is restarting.";
+  } else if (p.state === "error") {
+    updateUrl = null;
+    btn.disabled = false;
+    btn.textContent = "Check for updates";
+    status.textContent = p.message || "Update failed.";
+  }
+});

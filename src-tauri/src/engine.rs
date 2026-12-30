@@ -11,8 +11,12 @@ use std::time::{Duration, Instant};
 
 pub enum Command {
     /// Preload this language's model in the background.
-    Preload { code: String },
-    Start { code: String },
+    Preload {
+        code: String,
+    },
+    Start {
+        code: String,
+    },
     Stop,
 }
 
@@ -123,9 +127,7 @@ fn dictate(
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or("no microphone found")?;
+    let device = host.default_input_device().ok_or("no microphone found")?;
     let config = device
         .default_input_config()
         .map_err(|e| format!("microphone error: {e}"))?;
@@ -137,7 +139,9 @@ fn dictate(
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(256);
     let err_tx = evt.clone();
     let stream = build_stream(&device, &config, channels, audio_tx, err_tx)?;
-    stream.play().map_err(|e| format!("microphone error: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("microphone error: {e}"))?;
 
     let _ = evt.send(EngineEvent::Loading);
     load(code, loaded)?;
@@ -252,9 +256,8 @@ fn build_stream(
         cpal::SampleFormat::I16 => device.build_input_stream(
             stream_config.clone(),
             move |data: &[i16], _| {
-                let _ = audio_tx.try_send(
-                    data.iter().map(|s| *s as f32 / i16::MAX as f32).collect(),
-                );
+                let _ =
+                    audio_tx.try_send(data.iter().map(|s| *s as f32 / i16::MAX as f32).collect());
             },
             err_fn,
             None,

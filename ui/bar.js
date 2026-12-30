@@ -4,12 +4,11 @@ const win = window.__TAURI__.window.getCurrentWindow();
 const { LogicalSize, LogicalPosition } = window.__TAURI__.window;
 
 const $ = (id) => document.getElementById(id);
-const BAR_WIDTH = 224;
+const BAR_WIDTH = 242;
 let state = null;
 let phase = "idle";
 let noticeTimer = null;
 let lastHeight = 0;
-let lastLanguage = null;
 
 // Grow upward: the pill stays where the user put it, cards open above it.
 async function fitHeight() {
@@ -34,6 +33,9 @@ function render() {
   const listening = state.listening;
   $("settingsBtn").disabled = listening;
   $("langBtn").disabled = listening || state.enabled.length < 2;
+  $("langCode").textContent = state.current
+    ? state.current.split(/[-_]/)[0].toUpperCase()
+    : "";
   $("langBtn").title = state.currentName
     ? `${state.currentName} — click to switch language`
     : "No language yet — open Settings";
@@ -48,10 +50,6 @@ function render() {
   if (!listening) partial.innerHTML = '<span class="placeholder">Listening…</span>';
   $("held").classList.toggle("show", !!state.heldText);
   $("heldText").textContent = state.heldText || "";
-  if (lastLanguage && state.current !== lastLanguage && state.currentName) {
-    showNotice(state.currentName);
-  }
-  lastLanguage = state.current;
   fitHeight();
 }
 

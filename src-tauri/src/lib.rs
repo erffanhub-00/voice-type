@@ -3,13 +3,15 @@ mod config;
 mod download;
 mod engine;
 mod typing;
+mod update;
 
 use config::Config;
 use download::DownloadEvent;
 use engine::{Command, Engine, EngineEvent};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -29,9 +31,42 @@ pub struct AppState {
     listening: AtomicBool,
     target: Mutex<isize>,
     held_text: Mutex<String>,
-    downloads: Mutex<HashMap<String, f32>>,
+    downloads: Mutex<Downloads>,
     shortcut_error: Mutex<Option<String>>,
     watch: Mutex<Option<typing::TakeoverWatch>>,
+}
+
+/// The download queue: one active download, the rest waiting in order.
+/// The user can queue several languages and walk away; each installs
+/// and enables itself when its turn comes.
+#[derive(Default)]
+pub struct Downloads {
+    active: Option<String>,
+    queued: VecDeque<String>,
+    progress: HashMap<String, f32>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Downloads {
+    fn status(&self, code: &str) -> Option<(&'static str, usize)> {
+        if self.active.as_deref() == Some(code) {
+            return Some(("downloading", 0));
+        }
+        self.queued
+            .iter()
+            .position(|c| c == code)
+            .map(|i| ("queued", i + 1))
+    }
+    fn contains(&self, code: &str) -> bool {
+        self.status(code).is_some()
+    }
+    fn finish(&mut self, code: &str) {
+        if self.active.as_deref() == Some(code) {
+            self.active = None;
+        }
+        self.queued.retain(|c| c != code);
+        self.progress.remove(code);
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -215,10 +250,7 @@ fn spawn_engine_pump(app: AppHandle) {
                         }
                         held.push_str(&text);
                         drop(held);
-                        notice(
-                            &app,
-                            "Text held here — this app cannot receive typing",
-                        );
+                        notice(&app, "Text held here — this app cannot receive typing");
                         emit_state(&app);
                     } else {
                         let needs_space = matches!(last_char, Some(c) if !c.is_whitespace())
@@ -262,6 +294,41 @@ fn spawn_engine_pump(app: AppHandle) {
     });
 }
 
+/// One worker drains the queue in order. Cancelled-while-queued items
+/// are skipped when their turn comes.
+fn spawn_download_worker(
+    app: AppHandle,
+    queue_rx: std::sync::mpsc::Receiver<String>,
+    event_tx: std::sync::mpsc::Sender<DownloadEvent>,
+) {
+    std::thread::spawn(move || {
+        while let Ok(code) = queue_rx.recv() {
+            let cancel = {
+                let state = app.state::<AppState>();
+                let mut downloads = state.downloads.lock().unwrap();
+                if !downloads.queued.iter().any(|c| c == &code) {
+                    continue; // cancelled while waiting
+                }
+                downloads.queued.retain(|c| c != &code);
+                downloads.active = Some(code.clone());
+                downloads.cancel = Arc::new(AtomicBool::new(false));
+                downloads.cancel.clone()
+            };
+            emit_state(&app);
+            let _ = app.emit(
+                "download",
+                serde_json::json!({ "code": code, "progress": 0.0 }),
+            );
+            if download::language_ready(&code) {
+                // A queued sibling with the same pack already installed it.
+                let _ = event_tx.send(DownloadEvent::Done { code });
+            } else {
+                download::download_language_blocking(&code, &event_tx, &cancel);
+            }
+        }
+    });
+}
+
 fn spawn_download_pump(app: AppHandle, rx: std::sync::mpsc::Receiver<DownloadEvent>) {
     std::thread::spawn(move || {
         while let Ok(event) = rx.recv() {
@@ -273,14 +340,19 @@ fn spawn_download_pump(app: AppHandle, rx: std::sync::mpsc::Receiver<DownloadEve
                     } else {
                         0.0
                     };
-                    state.downloads.lock().unwrap().insert(code.clone(), pct);
+                    state
+                        .downloads
+                        .lock()
+                        .unwrap()
+                        .progress
+                        .insert(code.clone(), pct);
                     let _ = app.emit(
                         "download",
                         serde_json::json!({ "code": code, "progress": pct }),
                     );
                 }
                 DownloadEvent::Done { code } => {
-                    state.downloads.lock().unwrap().remove(&code);
+                    state.downloads.lock().unwrap().finish(&code);
                     {
                         let mut cfg = state.config.lock().unwrap();
                         if !cfg.enabled.contains(&code) {
@@ -301,8 +373,16 @@ fn spawn_download_pump(app: AppHandle, rx: std::sync::mpsc::Receiver<DownloadEve
                     );
                     emit_state(&app);
                 }
+                DownloadEvent::Cancelled { code } => {
+                    state.downloads.lock().unwrap().finish(&code);
+                    let _ = app.emit(
+                        "download",
+                        serde_json::json!({ "code": code, "cancelled": true }),
+                    );
+                    emit_state(&app);
+                }
                 DownloadEvent::Failed { code, message } => {
-                    state.downloads.lock().unwrap().remove(&code);
+                    state.downloads.lock().unwrap().finish(&code);
                     let _ = app.emit(
                         "download",
                         serde_json::json!({ "code": code, "error": message }),
@@ -329,6 +409,8 @@ struct LanguageView {
     enabled: bool,
     ready: bool,
     progress: Option<f32>,
+    status: Option<String>,
+    queue_position: usize,
     size_mb: f32,
 }
 
@@ -343,7 +425,9 @@ fn list_languages(state: State<AppState>) -> Vec<LanguageView> {
             name: lang.name.to_string(),
             enabled: cfg.enabled.iter().any(|c| c == lang.code),
             ready: download::language_ready(lang.code),
-            progress: downloads.get(lang.code).copied(),
+            progress: downloads.progress.get(lang.code).copied(),
+            status: downloads.status(lang.code).map(|(s, _)| s.to_string()),
+            queue_position: downloads.status(lang.code).map(|(_, p)| p).unwrap_or(0),
             size_mb: catalog::pack(lang.pack)
                 .map(|p| p.size as f32 / 1_048_576.0)
                 .unwrap_or(0.0),
@@ -402,17 +486,19 @@ fn set_language_enabled(
             let _ = state.engine.commands.send(Command::Preload { code });
             emit_state(&app);
         } else {
-            // Deduplicate: one download per pack at a time.
-            let pack = catalog::language(&code).map(|l| l.pack.to_string());
-            let already = {
-                let downloads = state.downloads.lock().unwrap();
-                downloads.keys().any(|c| {
-                    catalog::language(c).map(|l| l.pack.to_string()) == pack
-                })
+            // Queue it. Downloads run one at a time, in the order the
+            // user picked them; each enables itself when installed.
+            let queued = {
+                let mut downloads = state.downloads.lock().unwrap();
+                if downloads.contains(&code) {
+                    false
+                } else {
+                    downloads.queued.push_back(code.clone());
+                    true
+                }
             };
-            if !already {
-                state.downloads.lock().unwrap().insert(code.clone(), 0.0);
-                download::download_language(code, download_tx.0.clone());
+            if queued {
+                let _ = download_tx.0.send(code);
             }
             emit_state(&app);
         }
@@ -437,7 +523,72 @@ fn set_language_enabled(
     }
 }
 
-pub struct DownloadTx(std::sync::mpsc::Sender<DownloadEvent>);
+pub struct DownloadTx(std::sync::mpsc::Sender<String>);
+
+#[tauri::command]
+fn cancel_download(app: AppHandle, state: State<AppState>, code: String) {
+    {
+        let mut downloads = state.downloads.lock().unwrap();
+        if downloads.active.as_deref() == Some(code.as_str()) {
+            downloads.cancel.store(true, Ordering::SeqCst);
+        } else {
+            downloads.queued.retain(|c| c != &code);
+            downloads.progress.remove(&code);
+        }
+    }
+    emit_state(&app);
+}
+
+#[tauri::command]
+fn check_update(app: AppHandle) {
+    std::thread::spawn(move || match update::check() {
+        Ok(info) => {
+            let _ = app.emit(
+                "update",
+                serde_json::json!({
+                    "state": if info.available { "available" } else { "uptodate" },
+                    "current": info.current,
+                    "latest": info.latest,
+                    "downloadUrl": info.download_url,
+                    "sizeMb": info.size_mb,
+                }),
+            );
+        }
+        Err(message) => {
+            let _ = app.emit(
+                "update",
+                serde_json::json!({ "state": "error", "message": message }),
+            );
+        }
+    });
+}
+
+#[tauri::command]
+fn install_update(app: AppHandle, download_url: String) {
+    std::thread::spawn(move || {
+        let progress_app = app.clone();
+        let result = update::download_and_extract(&download_url, |pct| {
+            let _ = progress_app.emit(
+                "update",
+                serde_json::json!({ "state": "downloading", "progress": pct }),
+            );
+        })
+        .and_then(|new_exe| update::launch_swap(&new_exe));
+        match result {
+            Ok(()) => {
+                let _ = app.emit("update", serde_json::json!({ "state": "restarting" }));
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                app.exit(0);
+            }
+            Err(message) => {
+                let _ = app.emit(
+                    "update",
+                    serde_json::json!({ "state": "error", "message": message }),
+                );
+            }
+        }
+    });
+}
 
 #[tauri::command]
 fn open_settings_cmd(app: AppHandle) {
@@ -459,8 +610,10 @@ fn set_shortcut(app: AppHandle, state: State<AppState>, index: usize) {
             cfg.save();
         }
         Err(e) => {
-            *state.shortcut_error.lock().unwrap() =
-                Some(format!("Shortcut {} is taken by another app", SHORTCUTS[index]));
+            *state.shortcut_error.lock().unwrap() = Some(format!(
+                "Shortcut {} is taken by another app",
+                SHORTCUTS[index]
+            ));
             let _ = e;
             // Restore the previous one.
             let prev = state.config.lock().unwrap().shortcut;
@@ -509,7 +662,6 @@ fn clear_held(app: AppHandle, state: State<AppState>) {
     state.held_text.lock().unwrap().clear();
     emit_state(&app);
 }
-
 
 /// Open one of the About links in the default browser. Fixed list only —
 /// the UI can never ask for an arbitrary URL.
@@ -562,20 +714,17 @@ pub fn self_test() -> i32 {
     let log_path = crate::config::data_dir().join("self-test.log");
     let mut lines: Vec<String> = Vec::new();
     let mut ok = true;
-    let mut step = |name: &str, result: Result<(), String>, lines: &mut Vec<String>| {
-        match result {
-            Ok(()) => lines.push(format!("OK   {name}")),
-            Err(e) => {
-                ok = false;
-                lines.push(format!("FAIL {name}: {e}"));
-            }
+    let mut step = |name: &str, result: Result<(), String>, lines: &mut Vec<String>| match result {
+        Ok(()) => lines.push(format!("OK   {name}")),
+        Err(e) => {
+            ok = false;
+            lines.push(format!("FAIL {name}: {e}"));
         }
     };
     let _ = std::fs::create_dir_all(crate::config::data_dir());
     step(
         "portable data folder writable",
-        std::fs::write(crate::config::data_dir().join(".probe"), b"ok")
-            .map_err(|e| e.to_string()),
+        std::fs::write(crate::config::data_dir().join(".probe"), b"ok").map_err(|e| e.to_string()),
         &mut lines,
     );
     step(
@@ -591,7 +740,9 @@ pub fn self_test() -> i32 {
     );
     // Real download through the same code path the settings button uses.
     let (tx, rx) = std::sync::mpsc::channel::<DownloadEvent>();
-    download::download_language("fa".to_string(), tx);
+    std::thread::spawn(move || {
+        download::download_language_blocking("fa", &tx, &AtomicBool::new(false));
+    });
     let mut download_result = Err("timed out".to_string());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     while std::time::Instant::now() < deadline {
@@ -605,6 +756,10 @@ pub fn self_test() -> i32 {
                 break;
             }
             Ok(DownloadEvent::Progress { .. }) => {}
+            Ok(DownloadEvent::Cancelled { .. }) => {
+                download_result = Err("cancelled".into());
+                break;
+            }
             Err(_) => break,
         }
     }
@@ -639,6 +794,7 @@ pub fn run() {
         });
     }
     let (download_tx, download_rx) = std::sync::mpsc::channel::<DownloadEvent>();
+    let (queue_tx, queue_rx) = std::sync::mpsc::channel::<String>();
     let shortcut_index = config.shortcut.min(SHORTCUTS.len() - 1);
 
     tauri::Builder::default()
@@ -662,17 +818,20 @@ pub fn run() {
             listening: AtomicBool::new(false),
             target: Mutex::new(0),
             held_text: Mutex::new(String::new()),
-            downloads: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(Downloads::default()),
             shortcut_error: Mutex::new(None),
             watch: Mutex::new(None),
         })
-        .manage(DownloadTx(download_tx))
+        .manage(DownloadTx(queue_tx))
         .invoke_handler(tauri::generate_handler![
             get_state,
             list_languages,
             toggle,
             switch_language,
             set_language_enabled,
+            cancel_download,
+            check_update,
+            install_update,
             open_settings_cmd,
             set_shortcut,
             set_start_with_windows,
@@ -686,6 +845,7 @@ pub fn run() {
             let handle = app.handle().clone();
             spawn_engine_pump(handle.clone());
             spawn_download_pump(handle.clone(), download_rx);
+            spawn_download_worker(handle.clone(), queue_rx, download_tx);
 
             // Shortcut
             if let Err(_) = handle.global_shortcut().register(SHORTCUTS[shortcut_index]) {
@@ -760,7 +920,7 @@ pub fn run() {
                     // First run: bottom center, above the taskbar.
                     let size = monitor.size();
                     let scale = monitor.scale_factor();
-                    let x = (size.width as f64 / scale - 224.0) / 2.0;
+                    let x = (size.width as f64 / scale - 242.0) / 2.0;
                     let y = size.height as f64 / scale - 140.0;
                     let _ = bar.set_position(tauri::LogicalPosition::new(x, y));
                 }

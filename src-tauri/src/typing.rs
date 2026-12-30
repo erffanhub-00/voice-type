@@ -42,10 +42,10 @@ mod imp {
         VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
-        WM_SYSKEYDOWN,
+        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN,
     };
 
     pub fn foreground() -> isize {
@@ -191,7 +191,8 @@ mod imp {
             let thread = std::thread::spawn(move || unsafe {
                 let module = GetModuleHandleW(None).unwrap_or_default();
                 let kb: Option<HHOOK> =
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(module.into()), 0).ok();
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(module.into()), 0)
+                        .ok();
                 let ms: Option<HHOOK> =
                     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(module.into()), 0).ok();
                 let _ = tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
@@ -235,9 +236,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{
-    foreground, foreground_is_elevated, set_bar_hwnd, type_text, TakeoverWatch,
-};
+pub use imp::{foreground, foreground_is_elevated, set_bar_hwnd, type_text, TakeoverWatch};
 
 #[cfg(not(windows))]
 mod stub {
@@ -263,6 +262,4 @@ mod stub {
 }
 
 #[cfg(not(windows))]
-pub use stub::{
-    foreground, foreground_is_elevated, set_bar_hwnd, type_text, TakeoverWatch,
-};
+pub use stub::{foreground, foreground_is_elevated, set_bar_hwnd, type_text, TakeoverWatch};
