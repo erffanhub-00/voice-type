@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>VoiceType Settings</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="settings">
+<div class="settings-wrap">
+  <div class="titlebar" data-tauri-drag-region>
+    <h1>VoiceType</h1>
+    <span class="badge">Offline</span>
+    <button class="close-btn" id="closeBtn" title="Close">✕</button>
+  </div>
+  <div class="content">
+    <p class="hint">Press the shortcut or the microphone button, speak, and your words appear where your cursor is. Everything runs on this computer — no account, no cloud.</p>
+
+    <div class="section-title">Languages</div>
+    <input class="search" id="search" type="text" placeholder="Search languages…">
+    <div class="lang-list" id="langList"></div>
+
+    <div class="section-title">General</div>
+    <div class="card">
+      <div class="field">
+        <label>Shortcut<span class="sub">Start and stop dictation from anywhere</span></label>
+        <select id="shortcut"></select>
+      </div>
+      <div class="field">
+        <label>Start with Windows<span class="sub">Show the bar when you sign in</span></label>
+        <button class="toggle" id="startToggle" title="Start with Windows"><i></i></button>
+      </div>
+    </div>
+    <div class="error" id="error"></div>
+  </div>
+  <div class="footer">
+    <span id="version"></span>
+    <span>Powered by TinyASR · Erffan Hub</span>
+  </div>
+</div>
+<script src="settings.js"></script>
+</body>
+</html>

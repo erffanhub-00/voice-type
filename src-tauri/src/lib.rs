@@ -1,0 +1,701 @@
+mod catalog;
+mod config;
+mod download;
+mod engine;
+mod typing;
+
+use config::Config;
+use download::DownloadEvent;
+use engine::{Command, Engine, EngineEvent};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+pub const SHORTCUTS: &[&str] = &[
+    "ctrl+alt+space",
+    "ctrl+alt+v",
+    "ctrl+shift+space",
+    "alt+shift+v",
+];
+
+pub struct AppState {
+    config: Mutex<Config>,
+    engine: Engine,
+    listening: AtomicBool,
+    target: Mutex<isize>,
+    held_text: Mutex<String>,
+    downloads: Mutex<HashMap<String, f32>>,
+    shortcut_error: Mutex<Option<String>>,
+    watch: Mutex<Option<typing::TakeoverWatch>>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct StateView {
+    enabled: Vec<String>,
+    current: String,
+    current_name: String,
+    listening: bool,
+    shortcut: usize,
+    shortcuts: Vec<String>,
+    shortcut_error: Option<String>,
+    start_with_windows: bool,
+    version: String,
+    held_text: String,
+}
+
+fn state_view(state: &AppState) -> StateView {
+    let cfg = state.config.lock().unwrap();
+    StateView {
+        current_name: catalog::language(&cfg.current)
+            .map(|l| l.name.to_string())
+            .unwrap_or_default(),
+        enabled: cfg.enabled.clone(),
+        current: cfg.current.clone(),
+        listening: state.listening.load(Ordering::SeqCst),
+        shortcut: cfg.shortcut,
+        shortcuts: SHORTCUTS.iter().map(|s| s.to_string()).collect(),
+        shortcut_error: state.shortcut_error.lock().unwrap().clone(),
+        start_with_windows: cfg.start_with_windows,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        held_text: state.held_text.lock().unwrap().clone(),
+    }
+}
+
+fn emit_state(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let _ = app.emit("state", state_view(&state));
+}
+
+fn notice(app: &AppHandle, message: &str) {
+    let _ = app.emit("notice", message.to_string());
+}
+
+fn open_settings(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn toggle_dictation(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.listening.load(Ordering::SeqCst) {
+        let _ = state.engine.commands.send(Command::Stop);
+        return;
+    }
+    let (current, has_language) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.current.clone(), !cfg.enabled.is_empty())
+    };
+    if !has_language || current.is_empty() {
+        open_settings(app);
+        notice(app, "Download a language first");
+        return;
+    }
+    if !download::language_ready(&current) {
+        open_settings(app);
+        notice(app, "This language is still downloading");
+        return;
+    }
+    let fg = typing::foreground();
+    let own_window = ["bar", "settings"].iter().any(|label| {
+        app.get_webview_window(label)
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            == Some(fg)
+    });
+    if own_window {
+        notice(app, "Click where you want to write first");
+        return;
+    }
+    *state.target.lock().unwrap() = fg;
+    state.held_text.lock().unwrap().clear();
+    state.listening.store(true, Ordering::SeqCst);
+    *state.watch.lock().unwrap() = Some(typing::TakeoverWatch::start());
+    spawn_takeover_poll(app.clone());
+    let _ = state.engine.commands.send(Command::Start { code: current });
+    set_tray_listening(app, true);
+    emit_state(app);
+}
+
+/// While dictating, stop if the user types, clicks elsewhere, or the
+/// foreground app changes. Final text is never revised after typing.
+fn spawn_takeover_poll(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let state = app.state::<AppState>();
+        if !state.listening.load(Ordering::SeqCst) {
+            break;
+        }
+        let took_over = state
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|w| w.took_over())
+            .unwrap_or(false);
+        let target = *state.target.lock().unwrap();
+        let fg = typing::foreground();
+        let bar = app
+            .get_webview_window("bar")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        if took_over || (target != 0 && fg != target && fg != bar) {
+            let _ = state.engine.commands.send(Command::Stop);
+            break;
+        }
+    });
+}
+
+fn set_tray_listening(app: &AppHandle, listening: bool) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let bytes: &[u8] = if listening {
+            include_bytes!("../icons/tray-listening.png")
+        } else {
+            include_bytes!("../icons/tray.png")
+        };
+        if let Ok(icon) = tauri::image::Image::from_bytes(bytes) {
+            let _ = tray.set_icon(Some(icon));
+        }
+        let _ = tray.set_tooltip(Some(if listening {
+            "VoiceType — listening"
+        } else {
+            "VoiceType"
+        }));
+    }
+}
+
+/// Forward engine events: partials to the bar, commits typed once.
+fn spawn_engine_pump(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut last_char: Option<char> = None;
+        loop {
+            let event = {
+                let state = app.state::<AppState>();
+                let rx = state.engine.events.lock().unwrap();
+                rx.recv()
+            };
+            let Ok(event) = event else { break };
+            let state = app.state::<AppState>();
+            match event {
+                EngineEvent::Loading => {
+                    let _ = app.emit("phase", "loading");
+                }
+                EngineEvent::Listening => {
+                    let _ = app.emit("phase", "listening");
+                }
+                EngineEvent::Partial(text) => {
+                    let _ = app.emit("partial", text);
+                }
+                EngineEvent::Level(level) => {
+                    let _ = app.emit("level", level);
+                }
+                EngineEvent::Commit(text) => {
+                    let target = *state.target.lock().unwrap();
+                    let fg = typing::foreground();
+                    let bar = app
+                        .get_webview_window("bar")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        .unwrap_or(0);
+                    let wrong_app = target != 0 && fg != target && fg != bar;
+                    if wrong_app || typing::foreground_is_elevated() {
+                        // Never type into the wrong app, never silently
+                        // overwrite the clipboard. Hold it for the user.
+                        let mut held = state.held_text.lock().unwrap();
+                        if !held.is_empty() && !held.ends_with(' ') {
+                            held.push(' ');
+                        }
+                        held.push_str(&text);
+                        drop(held);
+                        notice(
+                            &app,
+                            "Text held here — this app cannot receive typing",
+                        );
+                        emit_state(&app);
+                    } else {
+                        let needs_space = matches!(last_char, Some(c) if !c.is_whitespace())
+                            && !text.starts_with(|c: char| ".,!?;:%)]}".contains(c));
+                        let to_type = if needs_space {
+                            format!(" {text}")
+                        } else {
+                            text.clone()
+                        };
+                        match typing::type_text(&to_type) {
+                            Ok(()) => {
+                                last_char = text.chars().last();
+                            }
+                            Err(e) => {
+                                let mut held = state.held_text.lock().unwrap();
+                                if !held.is_empty() && !held.ends_with(' ') {
+                                    held.push(' ');
+                                }
+                                held.push_str(&text);
+                                drop(held);
+                                notice(&app, &e);
+                                emit_state(&app);
+                            }
+                        }
+                    }
+                }
+                EngineEvent::Stopped => {
+                    state.listening.store(false, Ordering::SeqCst);
+                    *state.watch.lock().unwrap() = None;
+                    last_char = None;
+                    set_tray_listening(&app, false);
+                    let _ = app.emit("phase", "idle");
+                    let _ = app.emit("partial", "");
+                    emit_state(&app);
+                }
+                EngineEvent::Error(message) => {
+                    notice(&app, &message);
+                }
+            }
+        }
+    });
+}
+
+fn spawn_download_pump(app: AppHandle, rx: std::sync::mpsc::Receiver<DownloadEvent>) {
+    std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            let state = app.state::<AppState>();
+            match event {
+                DownloadEvent::Progress { code, done, total } => {
+                    let pct = if total > 0 {
+                        done as f32 / total as f32
+                    } else {
+                        0.0
+                    };
+                    state.downloads.lock().unwrap().insert(code.clone(), pct);
+                    let _ = app.emit(
+                        "download",
+                        serde_json::json!({ "code": code, "progress": pct }),
+                    );
+                }
+                DownloadEvent::Done { code } => {
+                    state.downloads.lock().unwrap().remove(&code);
+                    {
+                        let mut cfg = state.config.lock().unwrap();
+                        if !cfg.enabled.contains(&code) {
+                            cfg.enabled.push(code.clone());
+                        }
+                        if cfg.current.is_empty() {
+                            cfg.current = code.clone();
+                        }
+                        cfg.save();
+                    }
+                    let _ = state
+                        .engine
+                        .commands
+                        .send(Command::Preload { code: code.clone() });
+                    let _ = app.emit(
+                        "download",
+                        serde_json::json!({ "code": code, "progress": 1.0, "done": true }),
+                    );
+                    emit_state(&app);
+                }
+                DownloadEvent::Failed { code, message } => {
+                    state.downloads.lock().unwrap().remove(&code);
+                    let _ = app.emit(
+                        "download",
+                        serde_json::json!({ "code": code, "error": message }),
+                    );
+                    notice(&app, &message);
+                }
+            }
+        }
+    });
+}
+
+// ---------- Commands ----------
+
+#[tauri::command]
+fn get_state(state: State<AppState>) -> StateView {
+    state_view(&state)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanguageView {
+    code: String,
+    name: String,
+    enabled: bool,
+    ready: bool,
+    progress: Option<f32>,
+    size_mb: f32,
+}
+
+#[tauri::command]
+fn list_languages(state: State<AppState>) -> Vec<LanguageView> {
+    let cfg = state.config.lock().unwrap();
+    let downloads = state.downloads.lock().unwrap();
+    catalog::LANGUAGES
+        .iter()
+        .map(|lang| LanguageView {
+            code: lang.code.to_string(),
+            name: lang.name.to_string(),
+            enabled: cfg.enabled.iter().any(|c| c == lang.code),
+            ready: download::language_ready(lang.code),
+            progress: downloads.get(lang.code).copied(),
+            size_mb: catalog::pack(lang.pack)
+                .map(|p| p.size as f32 / 1_048_576.0)
+                .unwrap_or(0.0),
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn toggle(app: AppHandle) {
+    toggle_dictation(&app);
+}
+
+#[tauri::command]
+fn switch_language(app: AppHandle, state: State<AppState>) {
+    if state.listening.load(Ordering::SeqCst) {
+        return;
+    }
+    let next = {
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.enabled.len() < 2 {
+            return;
+        }
+        let idx = cfg
+            .enabled
+            .iter()
+            .position(|c| c == &cfg.current)
+            .unwrap_or(0);
+        cfg.current = cfg.enabled[(idx + 1) % cfg.enabled.len()].clone();
+        cfg.save();
+        cfg.current.clone()
+    };
+    let _ = state.engine.commands.send(Command::Preload { code: next });
+    emit_state(&app);
+}
+
+#[tauri::command]
+fn set_language_enabled(
+    app: AppHandle,
+    state: State<AppState>,
+    code: String,
+    enabled: bool,
+    download_tx: State<DownloadTx>,
+) {
+    if enabled {
+        if download::language_ready(&code) {
+            // Already on disk (maybe via a shared pack): instant.
+            let mut cfg = state.config.lock().unwrap();
+            if !cfg.enabled.contains(&code) {
+                cfg.enabled.push(code.clone());
+            }
+            if cfg.current.is_empty() {
+                cfg.current = code.clone();
+            }
+            cfg.save();
+            drop(cfg);
+            let _ = state.engine.commands.send(Command::Preload { code });
+            emit_state(&app);
+        } else {
+            // Deduplicate: one download per pack at a time.
+            let pack = catalog::language(&code).map(|l| l.pack.to_string());
+            let already = {
+                let downloads = state.downloads.lock().unwrap();
+                downloads.keys().any(|c| {
+                    catalog::language(c).map(|l| l.pack.to_string()) == pack
+                })
+            };
+            if !already {
+                state.downloads.lock().unwrap().insert(code.clone(), 0.0);
+                download::download_language(code, download_tx.0.clone());
+            }
+            emit_state(&app);
+        }
+    } else {
+        // Disabling a language never touches its pack on disk, so it can
+        // be re-enabled instantly any time.
+        let mut cfg = state.config.lock().unwrap();
+        cfg.enabled.retain(|c| c != &code);
+        if cfg.current == code {
+            cfg.current = cfg.enabled.first().cloned().unwrap_or_default();
+        }
+        let current = cfg.current.clone();
+        cfg.save();
+        drop(cfg);
+        if !current.is_empty() {
+            let _ = state
+                .engine
+                .commands
+                .send(Command::Preload { code: current });
+        }
+        emit_state(&app);
+    }
+}
+
+pub struct DownloadTx(std::sync::mpsc::Sender<DownloadEvent>);
+
+#[tauri::command]
+fn open_settings_cmd(app: AppHandle) {
+    open_settings(&app);
+}
+
+#[tauri::command]
+fn set_shortcut(app: AppHandle, state: State<AppState>, index: usize) {
+    if index >= SHORTCUTS.len() {
+        return;
+    }
+    let _ = app.global_shortcut().unregister_all();
+    let result = app.global_shortcut().register(SHORTCUTS[index]);
+    match result {
+        Ok(()) => {
+            *state.shortcut_error.lock().unwrap() = None;
+            let mut cfg = state.config.lock().unwrap();
+            cfg.shortcut = index;
+            cfg.save();
+        }
+        Err(e) => {
+            *state.shortcut_error.lock().unwrap() =
+                Some(format!("Shortcut {} is taken by another app", SHORTCUTS[index]));
+            let _ = e;
+            // Restore the previous one.
+            let prev = state.config.lock().unwrap().shortcut;
+            let _ = app.global_shortcut().register(SHORTCUTS[prev]);
+        }
+    }
+    emit_state(&app);
+}
+
+#[tauri::command]
+fn set_start_with_windows(state: State<AppState>, enabled: bool) {
+    #[cfg(windows)]
+    {
+        if let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey_with_flags(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                winreg::enums::KEY_SET_VALUE,
+            )
+        {
+            if enabled {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = key.set_value("VoiceType", &format!("\"{}\"", exe.display()));
+                }
+            } else {
+                let _ = key.delete_value("VoiceType");
+            }
+        }
+    }
+    let mut cfg = state.config.lock().unwrap();
+    cfg.start_with_windows = enabled;
+    cfg.save();
+}
+
+#[tauri::command]
+fn copy_held(state: State<AppState>) {
+    let text = state.held_text.lock().unwrap().clone();
+    if !text.is_empty() {
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(text);
+        }
+    }
+}
+
+#[tauri::command]
+fn clear_held(app: AppHandle, state: State<AppState>) {
+    state.held_text.lock().unwrap().clear();
+    emit_state(&app);
+}
+
+#[tauri::command]
+fn hide_bar(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("bar") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn save_bar_pos(state: State<AppState>, x: f32, y: f32) {
+    let mut cfg = state.config.lock().unwrap();
+    cfg.bar_pos = Some((x, y));
+    cfg.save();
+}
+
+pub fn run() {
+    let config = Config::load();
+    let engine = engine::spawn();
+    if !config.current.is_empty() && download::language_ready(&config.current) {
+        let _ = engine.commands.send(Command::Preload {
+            code: config.current.clone(),
+        });
+    }
+    let (download_tx, download_rx) = std::sync::mpsc::channel::<DownloadEvent>();
+    let shortcut_index = config.shortcut.min(SHORTCUTS.len() - 1);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("bar") {
+                let _ = win.show();
+            }
+        }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_dictation(app);
+                    }
+                })
+                .build(),
+        )
+        .manage(AppState {
+            config: Mutex::new(config),
+            engine,
+            listening: AtomicBool::new(false),
+            target: Mutex::new(0),
+            held_text: Mutex::new(String::new()),
+            downloads: Mutex::new(HashMap::new()),
+            shortcut_error: Mutex::new(None),
+            watch: Mutex::new(None),
+        })
+        .manage(DownloadTx(download_tx))
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            list_languages,
+            toggle,
+            switch_language,
+            set_language_enabled,
+            open_settings_cmd,
+            set_shortcut,
+            set_start_with_windows,
+            copy_held,
+            clear_held,
+            hide_bar,
+            save_bar_pos
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            spawn_engine_pump(handle.clone());
+            spawn_download_pump(handle.clone(), download_rx);
+
+            // Shortcut
+            if let Err(_) = handle.global_shortcut().register(SHORTCUTS[shortcut_index]) {
+                let state = handle.state::<AppState>();
+                *state.shortcut_error.lock().unwrap() = Some(format!(
+                    "Shortcut {} is taken by another app",
+                    SHORTCUTS[shortcut_index]
+                ));
+            }
+
+            // Tray
+            let show = MenuItem::with_id(app, "show", "Show bar", true, None::<&str>)?;
+            let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &settings, &quit])?;
+            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+            TrayIconBuilder::with_id("main")
+                .icon(icon)
+                .tooltip("VoiceType")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("bar") {
+                            let _ = win.show();
+                        }
+                    }
+                    "settings" => open_settings(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("bar") {
+                            if win.is_visible().unwrap_or(false) {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.show();
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+
+            // Bar window: restore position, never steal focus.
+            if let Some(bar) = app.get_webview_window("bar") {
+                let state = handle.state::<AppState>();
+                let pos = state.config.lock().unwrap().bar_pos;
+                if let Some((x, y)) = pos {
+                    let _ = bar.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+                } else if let Ok(Some(monitor)) = bar.primary_monitor() {
+                    // First run: bottom center, above the taskbar.
+                    let size = monitor.size();
+                    let scale = monitor.scale_factor();
+                    let x = (size.width as f64 / scale - 248.0) / 2.0;
+                    let y = size.height as f64 / scale - 150.0;
+                    let _ = bar.set_position(tauri::LogicalPosition::new(x, y));
+                }
+                if let Ok(hwnd) = bar.hwnd() {
+                    typing::set_bar_hwnd(hwnd.0 as isize);
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+                            WS_EX_TOOLWINDOW,
+                        };
+                        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        SetWindowLongPtrW(
+                            hwnd,
+                            GWL_EXSTYLE,
+                            ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize,
+                        );
+                    }
+                }
+            }
+            emit_state(&handle);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing settings hides it; the app lives in the tray.
+            if window.label() == "settings" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running VoiceType");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sanitize_never_types_control_keys() {
+        assert_eq!(crate::typing::sanitize("hello\nworld\t!"), "hello world !");
+        assert_eq!(crate::typing::sanitize("a\r\n\r\nb"), "a b");
+        assert_eq!(crate::typing::sanitize("سلام دنیا"), "سلام دنیا");
+    }
+
+    #[test]
+    fn catalog_is_consistent() {
+        for lang in crate::catalog::LANGUAGES {
+            assert!(crate::catalog::pack(lang.pack).is_some(), "{}", lang.code);
+        }
+        assert!(crate::catalog::language("fa").is_some());
+        assert!(crate::catalog::language("en").is_some());
+        // Persian and English share one download.
+        assert_eq!(
+            crate::catalog::language("fa").unwrap().pack,
+            crate::catalog::language("en").unwrap().pack
+        );
+    }
+}

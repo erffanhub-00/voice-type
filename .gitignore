@@ -1,0 +1,7 @@
+/src-tauri/target
+/src-tauri/gen
+**/target/
+/src-tauri/icons/*.png
+/src-tauri/icons/*.ico
+*.part
+.DS_Store

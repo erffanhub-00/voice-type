@@ -1,0 +1,148 @@
+//! Background language downloads. The user picks a language; everything
+//! about packs, checksums and decompression happens here, invisibly.
+
+use crate::catalog;
+use crate::config::models_dir;
+use sha1::{Digest, Sha1};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+const BASE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models";
+
+#[derive(Clone)]
+pub enum DownloadEvent {
+    Progress { code: String, done: u64, total: u64 },
+    Done { code: String },
+    Failed { code: String, message: String },
+}
+
+pub fn pack_path(pack_id: &str) -> PathBuf {
+    models_dir().join(format!("{pack_id}.tzf"))
+}
+
+pub fn vad_path() -> PathBuf {
+    models_dir().join("silero_vad.onnx")
+}
+
+/// A language is ready when its (hidden) pack and the shared VAD are on disk.
+pub fn language_ready(code: &str) -> bool {
+    match catalog::language(code) {
+        Some(lang) => pack_path(lang.pack).exists() && vad_path().exists(),
+        None => false,
+    }
+}
+
+/// Download whatever `code` needs, in a background thread.
+pub fn download_language(code: String, tx: Sender<DownloadEvent>) {
+    std::thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            let lang = catalog::language(&code).ok_or("unknown language")?;
+            let pack = catalog::pack(lang.pack).ok_or("unknown pack")?;
+            std::fs::create_dir_all(models_dir()).map_err(|e| e.to_string())?;
+            // Shared voice-activity file first (small), then the pack.
+            fetch(
+                "silero_vad.onnx.gz",
+                catalog::VAD_SIZE,
+                catalog::VAD_BLOB_SHA1,
+                &vad_path(),
+                &code,
+                &tx,
+            )?;
+            fetch(
+                &format!("{}.tzf.gz", pack.id),
+                pack.size,
+                pack.blob_sha1,
+                &pack_path(pack.id),
+                &code,
+                &tx,
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                let _ = tx.send(DownloadEvent::Done { code });
+            }
+            Err(message) => {
+                let _ = tx.send(DownloadEvent::Failed { code, message });
+            }
+        }
+    });
+}
+
+/// Download one gzipped file with resume, verify it, decompress atomically.
+fn fetch(
+    file: &str,
+    size: u64,
+    blob_sha1: &str,
+    dest: &Path,
+    code: &str,
+    tx: &Sender<DownloadEvent>,
+) -> Result<(), String> {
+    if dest.exists() {
+        return Ok(());
+    }
+    let part = dest.with_extension("part");
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if have > size {
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+    }
+    if have < size {
+        let url = format!("{BASE}/{file}");
+        let mut req = ureq::get(&url);
+        if have > 0 {
+            req = req.header("Range", &format!("bytes={have}-"));
+        }
+        let mut resp = req.call().map_err(|e| format!("download failed: {e}"))?;
+        // Server ignored the range: start over.
+        let append = have > 0 && resp.status().as_u16() == 206;
+        if !append {
+            have = 0;
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(&part)
+            .map_err(|e| e.to_string())?;
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            have += n as u64;
+            let _ = tx.send(DownloadEvent::Progress {
+                code: code.to_string(),
+                done: have.min(size),
+                total: size,
+            });
+        }
+        out.flush().map_err(|e| e.to_string())?;
+    }
+    // Verify: git blob sha1 of the gzipped file.
+    let gz = std::fs::read(&part).map_err(|e| e.to_string())?;
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", gz.len()).as_bytes());
+    hasher.update(&gz);
+    let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if digest != blob_sha1 {
+        let _ = std::fs::remove_file(&part);
+        return Err("downloaded file was damaged, please try again".into());
+    }
+    // Decompress to a temp file, then rename into place.
+    let tmp = dest.with_extension("tmp");
+    {
+        let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
+        let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        std::io::copy(&mut decoder, &mut out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&part);
+    Ok(())
+}
